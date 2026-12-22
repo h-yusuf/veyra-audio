@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 pub const FFT_N: usize = 2048;
-const RING: usize = 4096;
+const RING: usize = 16384;
 pub const BINS: usize = 72;
 pub const F_LO: f64 = 20.0;
 pub const F_HI: f64 = 20000.0;
@@ -28,7 +28,7 @@ impl Ring {
     pub fn push(&self, l: &[f64], r: &[f64]) {
         let mut w = self.write.load(Relaxed);
         for (a, b) in l.iter().zip(r) {
-            self.data[w % RING].store((0.5 * (a + b)) as f32 .to_bits(), Relaxed);
+            self.data[w % RING].store(((0.5 * (a + b)) as f32).to_bits(), Relaxed);
             w = w.wrapping_add(1);
         }
         self.write.store(w, Relaxed);
@@ -36,10 +36,11 @@ impl Ring {
 
     /// UI thread: the most recent FFT_N samples (a torn sample or two at the
     /// boundary is harmless for a display).
-    fn latest(&self, out: &mut [f64; FFT_N]) {
+    pub fn latest(&self, out: &mut [f64]) {
+        let n = out.len().min(RING);
         let w = self.write.load(Relaxed);
-        for (i, o) in out.iter_mut().enumerate() {
-            let idx = w.wrapping_sub(FFT_N).wrapping_add(i) % RING;
+        for (i, o) in out.iter_mut().take(n).enumerate() {
+            let idx = w.wrapping_sub(n).wrapping_add(i) % RING;
             *o = f32::from_bits(self.data[idx].load(Relaxed)) as f64;
         }
     }
@@ -105,7 +106,7 @@ impl Analyzer {
     }
 
     pub fn update(&mut self, ring: &Ring, fs: f64) {
-        ring.latest(&mut self.buf);
+        ring.latest(&mut self.buf[..]);
         for i in 0..FFT_N {
             self.re[i] = self.buf[i] * self.window[i];
             self.im[i] = 0.0;

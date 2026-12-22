@@ -1,19 +1,25 @@
 //! Stereo-linked lookahead peak limiter with a hard safety ceiling.
 //!
-//! Both channels share one gain, so the stereo image never shifts. A 1.5 ms
-//! lookahead lets the gain ramp down before a peak arrives; release is ~80 ms.
-//! Anything the envelope misses is clamped at the ceiling and counted as a clip.
+//! Both channels share one gain, so the stereo image never shifts.
+//! Gain path per sample:  target -> min-hold (lookahead) -> instant attack /
+//! ~80 ms release -> moving average over the lookahead window.
+//! Because the hold covers the whole window and the average only sees held
+//! values, the gain is fully down when a peak leaves the 1.5 ms delay line.
+//! The final clamp only catches float rounding; it is counted as a clip.
 
 const MAX_LOOKAHEAD: usize = 512; // 1.5 ms at 192 kHz = 288 samples
 
 pub struct Limiter {
     buf: [[f64; MAX_LOOKAHEAD]; 2],
+    gbuf: [f64; MAX_LOOKAHEAD],
+    gsum: f64,
     pos: usize,
     look: usize,
+    /// Samples the reduced gain is held after a peak (>= lookahead).
+    hold_len: usize,
     hold: f64,
     hold_left: usize,
     env: f64,
-    att: f64,
     rel: f64,
 }
 
@@ -27,21 +33,35 @@ pub struct Stats {
 
 impl Limiter {
     pub fn new() -> Self {
-        let mut l = Limiter { buf: [[0.0; MAX_LOOKAHEAD]; 2], pos: 0, look: 1, hold: 1.0, hold_left: 0, env: 1.0, att: 0.0, rel: 0.0 };
+        let mut l = Limiter {
+            buf: [[0.0; MAX_LOOKAHEAD]; 2],
+            gbuf: [1.0; MAX_LOOKAHEAD],
+            gsum: 0.0,
+            pos: 0,
+            look: 1,
+            hold_len: 1,
+            hold: 1.0,
+            hold_left: 0,
+            env: 1.0,
+            rel: 0.0,
+        };
         l.set_rate(48_000.0);
         l
     }
 
     pub fn set_rate(&mut self, fs: f64) {
         self.look = ((fs * 0.0015) as usize).clamp(1, MAX_LOOKAHEAD - 1);
-        // Reach ~99% of the target within the lookahead window.
-        self.att = 1.0 - (-4.6 / self.look as f64).exp();
+        // Hold longer than a 40 Hz cycle (25 ms): with big bass boosts the gain
+        // must not breathe within each wave, which would add distortion.
+        self.hold_len = ((fs * 0.03) as usize).max(self.look);
         self.rel = 1.0 - (-1.0 / (0.08 * fs)).exp();
         self.reset();
     }
 
     pub fn reset(&mut self) {
         self.buf = [[0.0; MAX_LOOKAHEAD]; 2];
+        self.gbuf = [1.0; MAX_LOOKAHEAD];
+        self.gsum = self.look as f64;
         self.hold = 1.0;
         self.hold_left = 0;
         self.env = 1.0;
@@ -55,41 +75,52 @@ impl Limiter {
     /// switching it doesn't jump the timing). `ceiling`: linear.
     pub fn process(&mut self, l: &mut [f64], r: &mut [f64], on: bool, ceiling: f64) -> Stats {
         let mut st = Stats::default();
-        let mut min_env: f64 = 1.0;
+        let mut min_g: f64 = 1.0;
+        let look = self.look;
         for (a, b) in l.iter_mut().zip(r.iter_mut()) {
             let peak = a.abs().max(b.abs());
             let target = if on && peak > ceiling { ceiling / peak } else { 1.0 };
             if target <= self.hold {
                 self.hold = target;
-                self.hold_left = self.look;
+                self.hold_left = self.hold_len;
             } else if self.hold_left > 0 {
                 self.hold_left -= 1;
             } else {
                 self.hold = target;
             }
-            let k = if self.hold < self.env { self.att } else { self.rel };
-            self.env += k * (self.hold - self.env);
-            min_env = min_env.min(self.env);
+            self.env = if self.hold < self.env { self.hold } else { self.env + self.rel * (self.hold - self.env) };
 
-            let rd = (self.pos + MAX_LOOKAHEAD - self.look) % MAX_LOOKAHEAD;
-            let (dl, dr) = (self.buf[0][rd], self.buf[1][rd]);
+            // Moving average of env over the last `look` samples.
+            let old = (self.pos + MAX_LOOKAHEAD - look) % MAX_LOOKAHEAD;
+            self.gsum += self.env - self.gbuf[old];
+            self.gbuf[self.pos] = self.env;
+            if self.pos == 0 {
+                // Re-sum once per lap so float drift can't accumulate.
+                self.gsum = (0..look).map(|k| self.gbuf[(MAX_LOOKAHEAD - k) % MAX_LOOKAHEAD]).sum();
+            }
+            let g = (self.gsum / look as f64).min(1.0);
+            min_g = min_g.min(g);
+
+            let (dl, dr) = (self.buf[0][old], self.buf[1][old]);
             self.buf[0][self.pos] = *a;
             self.buf[1][self.pos] = *b;
             self.pos = (self.pos + 1) % MAX_LOOKAHEAD;
 
-            let (mut ol, mut or) = (dl * self.env, dr * self.env);
+            let (mut ol, mut or) = (dl * g, dr * g);
+            // Count only real overs (> 0.001 dB), not rounding-level touches.
+            let over = ceiling * 1.000_115;
             if ol.abs() > ceiling {
+                st.clipped += (ol.abs() > over) as u32;
                 ol = ol.clamp(-ceiling, ceiling);
-                st.clipped += 1;
             }
             if or.abs() > ceiling {
+                st.clipped += (or.abs() > over) as u32;
                 or = or.clamp(-ceiling, ceiling);
-                st.clipped += 1;
             }
             *a = ol;
             *b = or;
         }
-        st.reduction_db = -20.0 * min_env.max(1e-6).log10();
+        st.reduction_db = -20.0 * min_g.max(1e-6).log10();
         st
     }
 }
@@ -125,7 +156,7 @@ mod tests {
         assert!(l.iter().chain(r.iter()).all(|v| v.abs() <= 0.98 + 1e-12));
         assert!(st.reduction_db > 5.0);
         // Lookahead catches nearly everything; clamping is rare.
-        assert!(st.clipped < 50, "clipped {}", st.clipped);
+        assert_eq!(st.clipped, 0);
     }
 
     #[test]

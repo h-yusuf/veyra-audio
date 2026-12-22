@@ -125,6 +125,7 @@ impl Coeffs {
         10.0 * (num / den).max(1e-30).log10()
     }
 
+    #[cfg(test)]
     /// Poles strictly inside the unit circle (|a2| < 1 and |a1| < 1 + a2).
     pub fn is_stable(&self) -> bool {
         self.a2.abs() < 1.0 && self.a1.abs() < 1.0 + self.a2

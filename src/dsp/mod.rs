@@ -18,7 +18,7 @@ pub mod spectrum;
 pub mod stereo;
 
 use biquad::{Coeffs, Kind, State};
-use equalizer::{BAND_Q, BANDS, Filter, MAX_FILTERS, MID_FREQ, MID_Q, TREBLE_FREQ};
+use equalizer::{BAND_Q, BANDS, Filter, MAX_FILTERS, MID_FREQ, MID_Q, TREBLE_FREQ, compensate};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*, fence};
 
@@ -44,6 +44,8 @@ pub struct Sound {
     pub room: f64,
     pub limiter_on: bool,
     pub ceiling_db: f64,
+    /// Left/right balance, -1 (left only) .. 0 (centre) .. 1 (right only).
+    pub balance: f64,
 }
 
 impl Default for Sound {
@@ -68,6 +70,33 @@ impl Default for Sound {
             room: 0.3,
             limiter_on: true,
             ceiling_db: -1.0,
+            balance: 0.0,
+        }
+    }
+}
+
+/// How much the preamp is lowered for boosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Headroom {
+    /// User preamp only; the limiter handles everything.
+    Off,
+    /// Lower by the boost beyond 6 dB; the lookahead limiter catches the rare
+    /// peaks above that. Loud like a typical EQ, never clipping.
+    #[default]
+    Balanced,
+    /// Lower by the whole boost: no limiting even on full-scale bass.
+    Full,
+}
+
+impl Headroom {
+    pub const ALL: [Headroom; 3] = [Headroom::Balanced, Headroom::Full, Headroom::Off];
+    pub const ALLOWANCE_DB: f64 = 6.0;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Headroom::Off => "Off (limiter only)",
+            Headroom::Balanced => "Balanced (recommended)",
+            Headroom::Full => "Full (quietest, no limiting)",
         }
     }
 }
@@ -90,21 +119,54 @@ pub const T_XFEED: usize = 2;
 pub const T_ROOM: usize = 3;
 pub const T_LIMIT_ON: usize = 4;
 pub const T_CEILING: usize = 5;
-const T_STAGE0: usize = 6;
+pub const T_BALANCE: usize = 6;
+const T_STAGE0: usize = 7;
 pub const TARGET_LEN: usize = T_STAGE0 + STAGES * 5;
 pub type Target = [f32; TARGET_LEN];
 
 impl Sound {
-    pub fn stages(&self) -> [Stage; STAGES] {
+    /// Presets carry only the tonal part (preamp, EQ, bass, tone, parametric);
+    /// stereo, crossfeed, room and limiter stay as the listener set them.
+    pub fn apply_tone(&mut self, p: &Sound) {
+        self.preamp_db = p.preamp_db;
+        self.eq_on = true;
+        self.bands = p.bands;
+        self.mid_db = p.mid_db;
+        self.treble_db = p.treble_db;
+        self.bass_on = true;
+        self.sub_db = p.sub_db;
+        self.punch_db = p.punch_db;
+        self.warmth_db = p.warmth_db;
+        self.peq_on = true;
+        self.filters = p.filters.clone();
+    }
+
+    pub fn same_tone(&self, p: &Sound) -> bool {
+        let close = |a: f64, b: f64| (a - b).abs() < 0.05;
+        close(self.preamp_db, p.preamp_db)
+            && self.bands.iter().zip(&p.bands).all(|(a, b)| close(*a, *b))
+            && close(self.mid_db, p.mid_db)
+            && close(self.treble_db, p.treble_db)
+            && close(self.sub_db, p.sub_db)
+            && close(self.punch_db, p.punch_db)
+            && close(self.warmth_db, p.warmth_db)
+            && self.filters == p.filters
+    }
+
+    /// Every filter stage. Graphic bands carry the solved gains (see
+    /// `equalizer::compensate`) so the combined curve matches the sliders.
+    pub fn stages(&self, fs: f64) -> [Stage; STAGES] {
         let off = Stage { active: false, kind: Kind::Peak, freq: 1000.0, gain: 0.0, q: 1.0 };
         let mut s = [off; STAGES];
         let mk = |on: bool, (kind, freq, q): (Kind, f64, f64), gain: f64| Stage { active: on && gain.abs() > 1e-3, kind, freq, gain, q };
         s[0] = mk(self.bass_on, bass::SUB, self.sub_db);
         s[1] = mk(self.bass_on, bass::PUNCH, self.punch_db);
         s[2] = mk(self.bass_on, bass::WARMTH, self.warmth_db);
-        s[3] = mk(self.eq_on, (Kind::Peak, MID_FREQ, MID_Q), self.mid_db);
-        s[4] = mk(self.eq_on, (Kind::HighShelf, TREBLE_FREQ, 0.707), self.treble_db);
-        for (i, g) in self.bands.iter().enumerate() {
+        // "Bass & tone" switch covers bass and the midrange/treble tone controls.
+        s[3] = mk(self.bass_on, (Kind::Peak, MID_FREQ, MID_Q), self.mid_db);
+        s[4] = mk(self.bass_on, (Kind::HighShelf, TREBLE_FREQ, 0.707), self.treble_db);
+        let bands = compensate(&self.bands, fs);
+        for (i, g) in bands.iter().enumerate() {
             s[5 + i] = mk(self.eq_on, (Kind::Peak, BANDS[i], BAND_Q), *g);
         }
         for (i, f) in self.filters.iter().take(MAX_FILTERS).enumerate() {
@@ -116,36 +178,45 @@ impl Sound {
 
     /// Combined magnitude of every active filter at `freq`, from the same
     /// coefficients the audio thread runs (preamp not included).
+    #[cfg(test)]
     pub fn response_db(&self, freq: f64, fs: f64) -> f64 {
-        self.stages().iter().filter(|s| s.active).map(|s| Coeffs::new(s.kind, s.freq, s.gain, s.q, fs).magnitude_db(freq, fs)).sum()
+        self.response_curve(&[freq], fs)[0]
+    }
+
+    /// Combined response at each frequency (filters built once).
+    pub fn response_curve(&self, freqs: &[f64], fs: f64) -> Vec<f64> {
+        let coeffs: Vec<Coeffs> = self.stages(fs).iter().filter(|s| s.active).map(|s| Coeffs::new(s.kind, s.freq, s.gain, s.q, fs)).collect();
+        freqs.iter().map(|&f| if f < fs * 0.49 { coeffs.iter().map(|c| c.magnitude_db(f, fs)).sum() } else { 0.0 }).collect()
     }
 
     /// Highest point of the combined response, 20 Hz - 20 kHz.
     pub fn peak_db(&self, fs: f64) -> f64 {
-        let coeffs: Vec<Coeffs> = self.stages().iter().filter(|s| s.active).map(|s| Coeffs::new(s.kind, s.freq, s.gain, s.q, fs)).collect();
         let hi = 20000f64.min(fs * 0.49);
-        (0..=400)
-            .map(|i| 20.0 * (hi / 20.0).powf(i as f64 / 400.0))
-            .map(|f| coeffs.iter().map(|c| c.magnitude_db(f, fs)).sum::<f64>())
-            .fold(0.0, f64::max)
+        let freqs: Vec<f64> = (0..=400).map(|i| 20.0 * (hi / 20.0).powf(i as f64 / 400.0)).collect();
+        self.response_curve(&freqs, fs).into_iter().fold(0.0, f64::max)
     }
 
-    /// Preamp actually applied: the user's value, lowered further if the
-    /// combined boost would otherwise exceed 0 dBFS (`auto` headroom).
-    pub fn effective_preamp(&self, auto: bool, fs: f64) -> f64 {
+    /// Preamp actually applied: the user's value, lowered further by the
+    /// headroom mode when the combined boost is large.
+    pub fn effective_preamp(&self, h: Headroom, fs: f64) -> f64 {
         let p = self.preamp_db.clamp(-24.0, 12.0);
-        if auto { p.min(-self.peak_db(fs)) } else { p }
+        match h {
+            Headroom::Off => p,
+            Headroom::Balanced => p.min(-(self.peak_db(fs) - Headroom::ALLOWANCE_DB).max(0.0)),
+            Headroom::Full => p.min(-self.peak_db(fs)),
+        }
     }
 
-    pub fn target(&self, auto_headroom: bool, fs: f64) -> Target {
+    pub fn target(&self, headroom: Headroom, fs: f64) -> Target {
         let mut t = [0f32; TARGET_LEN];
-        t[T_PREAMP] = self.effective_preamp(auto_headroom, fs) as f32;
+        t[T_PREAMP] = self.effective_preamp(headroom, fs) as f32;
         t[T_WIDTH] = if self.width_on { self.width.clamp(0.0, 2.0) as f32 } else { 1.0 };
         t[T_XFEED] = if self.crossfeed_on { self.crossfeed.clamp(0.0, 1.0) as f32 } else { 0.0 };
         t[T_ROOM] = if self.room_on { self.room.clamp(0.0, 1.0) as f32 } else { 0.0 };
         t[T_LIMIT_ON] = self.limiter_on as u8 as f32;
         t[T_CEILING] = self.ceiling_db.clamp(-12.0, 0.0) as f32;
-        for (i, s) in self.stages().iter().enumerate() {
+        t[T_BALANCE] = self.balance.clamp(-1.0, 1.0) as f32;
+        for (i, s) in self.stages(fs).iter().enumerate() {
             let o = T_STAGE0 + i * 5;
             t[o] = s.active as u8 as f32;
             t[o + 1] = s.kind.index() as f32;
@@ -219,6 +290,8 @@ pub struct Meters {
     pub max_busy_ns: AtomicU64,
     /// Any non-zero sample ever arrived from the tap.
     pub heard: AtomicBool,
+    /// Blocks whose input was far above full scale (feedback watchdog).
+    pub hot_blocks: AtomicU32,
 }
 
 impl Meters {
@@ -235,6 +308,7 @@ impl Meters {
             busy_ns: AtomicU64::new(0),
             max_busy_ns: AtomicU64::new(0),
             heard: AtomicBool::new(false),
+            hot_blocks: AtomicU32::new(0),
         }
     }
 
@@ -272,6 +346,7 @@ pub struct Chain {
     width: f64,
     xfeed: f64,
     room: f64,
+    balance: f64,
     crossfeed: crossfeed::Crossfeed,
     roomfx: crossfeed::Room,
     limiter: limiter::Limiter,
@@ -298,6 +373,7 @@ impl Chain {
             width: 1.0,
             xfeed: 0.0,
             room: 0.0,
+            balance: 0.0,
             crossfeed: crossfeed::Crossfeed::new(),
             roomfx: crossfeed::Room::new(),
             limiter: limiter::Limiter::new(),
@@ -310,6 +386,7 @@ impl Chain {
         c.width = c.target[T_WIDTH] as f64;
         c.xfeed = c.target[T_XFEED] as f64;
         c.room = c.target[T_ROOM] as f64;
+        c.balance = c.target[T_BALANCE] as f64;
         for i in 0..STAGES {
             let o = T_STAGE0 + i * 5;
             let l = &mut c.live[i];
@@ -321,10 +398,6 @@ impl Chain {
             l.coeffs = Coeffs::new(l.kind, l.freq, l.gain, l.q, fs);
         }
         c
-    }
-
-    pub fn sample_rate(&self) -> f64 {
-        self.fs
     }
 
     pub fn latency_frames(&self) -> usize {
@@ -412,6 +485,9 @@ impl Chain {
         if ip[0] > 0.0 || ip[1] > 0.0 {
             m.heard.store(true, Relaxed);
         }
+        if ip[0].max(ip[1]) > 2.0 {
+            m.hot_blocks.fetch_add(1, Relaxed);
+        }
         Meters::raise(&m.in_peak[0], ip[0]);
         Meters::raise(&m.in_peak[1], ip[1]);
 
@@ -460,6 +536,17 @@ impl Chain {
             }
         }
 
+        // Balance: attenuate the opposite side only (centre stays unity).
+        let b0 = self.balance;
+        self.balance = glide(self.balance, self.target[T_BALANCE] as f64);
+        if b0 != 0.0 || self.balance != 0.0 {
+            for (i, (x, y)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                let b = b0 + (self.balance - b0) * (i as f64 + 1.0) / nf;
+                *x *= (1.0 - b).min(1.0);
+                *y *= (1.0 + b).min(1.0);
+            }
+        }
+
         let ceiling = db_to_lin(self.target[T_CEILING] as f64);
         let st = self.limiter.process(l, r, self.target[T_LIMIT_ON] > 0.5, ceiling);
         Meters::raise(&m.reduction_db, st.reduction_db);
@@ -489,7 +576,7 @@ mod tests {
     }
 
     fn run(sound: &Sound, src: &[f64], fs: f64, block: usize) -> Vec<f64> {
-        let bus = ParamBus::new(&sound.target(true, fs));
+        let bus = ParamBus::new(&sound.target(Headroom::Full, fs));
         let m = Meters::new();
         let mut c = Chain::new(fs, &bus);
         let mut out = Vec::new();
@@ -525,7 +612,7 @@ mod tests {
         s.limiter_on = false;
         let src = sine(1000.0, fs, 48000, 0.1);
         // No auto-headroom here: measure the raw filter.
-        let bus = ParamBus::new(&s.target(false, fs));
+        let bus = ParamBus::new(&s.target(Headroom::Off, fs));
         let m = Meters::new();
         let mut c = Chain::new(fs, &bus);
         let (mut l, mut r) = (src.clone(), src.clone());
@@ -544,12 +631,14 @@ mod tests {
         s.bands = [12.0; 10];
         s.preamp_db = 0.0;
         let pk = s.peak_db(fs);
-        assert!(pk > 12.0);
-        assert!((s.effective_preamp(true, fs) + pk).abs() < 1e-9);
-        assert_eq!(s.effective_preamp(false, fs), 0.0);
+        // Compensated bands: the curve follows the sliders (+12), small ripple only.
+        assert!(pk > 11.5 && pk < 13.0, "peak {pk}");
+        assert!((s.effective_preamp(Headroom::Full, fs) + pk).abs() < 1e-9);
+        assert!((s.effective_preamp(Headroom::Balanced, fs) + pk - Headroom::ALLOWANCE_DB).abs() < 1e-9);
+        assert_eq!(s.effective_preamp(Headroom::Off, fs), 0.0);
         // A user preamp that is already low enough is kept.
         s.preamp_db = -20.0;
-        assert_eq!(s.effective_preamp(true, fs), -20.0);
+        assert_eq!(s.effective_preamp(Headroom::Full, fs), -20.0);
     }
 
     #[test]
@@ -558,15 +647,17 @@ mod tests {
         let a = Sound::default();
         let mut b = Sound::default();
         b.preamp_db = -12.0;
-        let bus = ParamBus::new(&a.target(true, fs));
+        let bus = ParamBus::new(&a.target(Headroom::Full, fs));
         let m = Meters::new();
         let mut c = Chain::new(fs, &bus);
-        let mut prev = 1.0f64;
         let mut biggest_step: f64 = 0.0;
-        bus.publish(&b.target(true, fs));
+        // Fill the limiter delay line first.
+        c.process(&mut vec![0.5; 256], &mut vec![0.5; 256], &bus, &m);
+        let mut prev = 0.5f64;
+        bus.publish(&b.target(Headroom::Full, fs));
         for _ in 0..200 {
-            let mut l = vec![1.0; 256];
-            let mut r = vec![1.0; 256];
+            let mut l = vec![0.5; 256];
+            let mut r = vec![0.5; 256];
             c.process(&mut l, &mut r, &bus, &m);
             for v in &l {
                 biggest_step = biggest_step.max((v - prev).abs());
@@ -574,17 +665,17 @@ mod tests {
             }
         }
         // -12 dB reached, never in one big step.
-        assert!((prev - db_to_lin(-12.0)).abs() < 1e-3, "final {prev}");
+        assert!((prev - 0.5 * db_to_lin(-12.0)).abs() < 1e-3, "final {prev}");
         assert!(biggest_step < 0.01, "step {biggest_step}");
     }
 
     #[test]
-    fn polaris_starter_preset_gets_needed_headroom() {
-        let p = crate::presets::builtin().into_iter().find(|p| p.name == "CCA Polaris - Deep Bass").unwrap();
+    fn warm_bass_preset_gets_needed_headroom() {
+        let p = crate::presets::builtin().into_iter().find(|p| p.name == "Warm Bass").unwrap();
         let s = p.sound;
         assert_eq!(s.preamp_db, -6.0);
         let fs = 48000.0;
-        let eff = s.effective_preamp(true, fs);
+        let eff = s.effective_preamp(Headroom::Full, fs);
         assert!(eff <= -6.0);
         assert!(eff + s.peak_db(fs) <= 1e-9);
     }
@@ -601,9 +692,38 @@ mod tests {
     }
 
     #[test]
+    fn bass_booster_curve_follows_sliders() {
+        // eqMac-style "Bass Booster" slider positions: the drawn curve is the real one.
+        let mut s = Sound::default();
+        s.bands = [11.0, 8.5, 7.0, 5.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for (i, f) in BANDS.iter().enumerate() {
+            assert!((s.response_db(*f, 48000.0) - s.bands[i]).abs() < 0.3);
+        }
+        let pk = s.peak_db(48000.0);
+        assert!(pk < 12.0, "peak {pk}");
+        // Balanced headroom: about -5 dB, not -19.
+        let eff = s.effective_preamp(Headroom::Balanced, 48000.0);
+        assert!(eff > -6.0 && eff < -4.5, "preamp {eff}");
+    }
+
+    #[test]
+    fn balance_attenuates_opposite_side_only() {
+        let fs = 48000.0;
+        let mut s = Sound::default();
+        s.balance = 0.5;
+        s.limiter_on = false;
+        let bus = ParamBus::new(&s.target(Headroom::Full, fs));
+        let m = Meters::new();
+        let mut c = Chain::new(fs, &bus);
+        let (mut l, mut r) = (vec![0.5; 4096], vec![0.5; 4096]);
+        c.process(&mut l, &mut r, &bus, &m);
+        assert!((l[4000] - 0.25).abs() < 1e-9 && (r[4000] - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn param_bus_roundtrip() {
         let s = Sound::default();
-        let t = s.target(true, 48000.0);
+        let t = s.target(Headroom::Full, 48000.0);
         let bus = ParamBus::new(&t);
         let mut out = [0f32; TARGET_LEN];
         assert!(bus.read(&mut out));
