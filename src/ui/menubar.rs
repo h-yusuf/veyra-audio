@@ -10,7 +10,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSViewController, NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRectEdge, NSSize, NSString, NSTimer};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRectEdge, NSSize, NSString, NSTimer};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
@@ -76,7 +76,11 @@ define_class!(
     impl AppDelegate {
         #[unsafe(method(statusClicked:))]
         fn status_clicked(&self, _sender: &AnyObject) {
-            toggle_popover();
+            let mtm = self.mtm();
+            let right = NSApplication::sharedApplication(mtm).currentEvent().is_some_and(|e| {
+                e.r#type() == objc2_app_kit::NSEventType::RightMouseUp || e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Control)
+            });
+            if right { context_menu(mtm) } else { toggle_popover() }
         }
     }
 );
@@ -107,12 +111,15 @@ fn setup(delegate: &AppDelegate) {
         unsafe {
             b.setTarget(Some(delegate));
             b.setAction(Some(sel!(statusClicked:)));
+            b.sendActionOn(objc2_app_kit::NSEventMask::LeftMouseUp | objc2_app_kit::NSEventMask::RightMouseUp);
         }
         b.setToolTip(Some(&NSString::from_str("Veyra Audio")));
     }
     let popover = NSPopover::new(mtm);
     popover.setBehavior(NSPopoverBehavior::Transient);
     popover.setAnimates(true);
+    // Graphite design is dark by intent.
+    popover.setAppearance(objc2_app_kit::NSAppearance::appearanceNamed(unsafe { objc2_app_kit::NSAppearanceNameDarkAqua }).as_deref());
     popover.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     let vc = NSViewController::new(mtm);
     BAR.with(|b| *b.borrow_mut() = Some(Bar { item, popover: popover.clone(), timer: None }));
@@ -162,6 +169,25 @@ pub fn close_popover() {
             unsafe { popover.performClose(None) };
         }
     }
+}
+
+/// Right-click on the menu bar icon.
+fn context_menu(mtm: MainThreadMarker) {
+    let Some((item, _)) = parts() else { return };
+    let Some(btn) = item.button(mtm) else { return };
+    let menu = objc2_app_kit::NSMenu::new(mtm);
+    let h = super::handler(mtm);
+    for (title, tag) in [("Equalizer & Effects…", super::T_ADVANCED), ("Settings…", super::T_SETTINGS), ("Quit Veyra Audio", super::T_QUIT)] {
+        let key = if tag == super::T_QUIT { "q" } else { "" };
+        let it = unsafe { objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(objc2_app_kit::NSMenuItem::alloc(mtm), &NSString::from_str(title), Some(sel!(menu:)), &NSString::from_str(key)) };
+        unsafe { it.setTarget(Some(&h)) };
+        it.setTag(tag);
+        if tag == super::T_QUIT {
+            menu.addItem(&objc2_app_kit::NSMenuItem::separatorItem(mtm));
+        }
+        menu.addItem(&it);
+    }
+    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0.0, btn.bounds().size.height + 4.0), Some(&btn));
 }
 
 /// Sections open/close: the popover follows the content height.

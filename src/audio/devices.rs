@@ -111,6 +111,16 @@ pub fn set_volume(id: AudioObjectID, v: f32) -> bool {
     !els.is_empty() && els.iter().all(|&e| set(id, addr(DEV_VOLUME, OUTPUT, e), &v).is_ok())
 }
 
+const DEV_MUTE: u32 = u32::from_be_bytes(*b"mute");
+
+pub fn muted(id: AudioObjectID) -> Option<bool> {
+    get::<u32>(id, addr(DEV_MUTE, OUTPUT, MAIN)).ok().map(|v| v != 0)
+}
+
+pub fn set_muted(id: AudioObjectID, on: bool) -> bool {
+    set(id, addr(DEV_MUTE, OUTPUT, MAIN), &(on as u32)).is_ok()
+}
+
 /// This process's Core Audio process object (for excluding it from the tap).
 pub fn own_process() -> AudioObjectID {
     let pid = std::process::id() as i32;

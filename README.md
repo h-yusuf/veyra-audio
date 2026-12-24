@@ -13,12 +13,12 @@ Built for Apple Silicon (tested on a MacBook Air M2, 8 GB). Requires macOS 14.4 
   current output device + a private aggregate device. Follows default-output
   changes, device disconnects, Bluetooth switches, sample-rate changes, sleep
   and wake. Quitting (or a crash) restores normal audio instantly.
-- **Menu bar popover** (360 pt, everything in one panel): Volume / Bass /
-  Width / Balance dials; the 10 EQ faders standing inside the live spectrum with
-  the real response curve and stereo meters (drag, scroll, double-click to
-  reset, Option for fine steps); preset menu with save/delete; preamp with
-  Auto headroom; collapsible Bass & tone, Stereo & space and Limiter sections
-  with their own switches; output device, sample rate and engine status.
+- **Menu bar popover** (410 pt, graphite theme: #101516 backdrop, #202627
+  cards, #43E8BC accent): power, mute + output volume, Bass / Width / Balance
+  values you drag or scroll; the equalizer as an interactive curve (10
+  draggable points on the real DSP response, live spectrum behind, preset menu,
+  reset), preamp with Auto headroom; Tone / Spatial / Limiter tabs; output
+  device and format. Right-click the menu bar icon for settings and quit.
 - **10-band graphic EQ** (32 Hz – 16 kHz, ±12 dB) with the response curve
   computed from the same biquad coefficients the audio thread runs.
 - **Parametric EQ**: up to 16 filters, Peak / Low shelf / High shelf / Low pass

@@ -349,6 +349,15 @@ fn capture(mtm: MainThreadMarker, dir: &std::path::Path) {
         holder.addSubview(&bg);
         holder.addSubview(&root);
         save(&holder, "popover.png");
+        for (i, n) in [(1, "popover-spatial.png"), (2, "popover-limiter.png"), (0, "")] {
+            super::popover::set_tab(i);
+            if !n.is_empty() {
+                let f = root.frame();
+                holder.setFrameSize(f.size);
+                bg.setFrame(f);
+                save(&holder, n);
+            }
+        }
     }
     super::equalizer::open(mtm, super::equalizer::Tab::Equalizer);
     for (i, n) in ["eq", "parametric", "effects", "settings"].iter().enumerate() {

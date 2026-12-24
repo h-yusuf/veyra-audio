@@ -9,6 +9,7 @@ pub mod icon;
 pub mod menubar;
 pub mod popover;
 pub mod settings;
+pub mod theme;
 
 use crate::app;
 use crate::dsp::{bass, biquad::Kind, equalizer::MAX_FILTERS};
@@ -16,7 +17,7 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSColor, NSControl, NSControlSize, NSFont, NSFontWeightRegular, NSFontWeightSemibold, NSPopUpButton, NSSlider, NSTextAlignment,
+    NSButton, NSColor, NSControl, NSControlSize, NSFont, NSFontWeightRegular, NSFontWeightSemibold, NSPopUpButton, NSSlider, NSTextAlignment,
     NSTextField, NSView,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -34,8 +35,8 @@ pub const T_WIDTH: isize = 13;
 pub const T_VOLUME: isize = 14;
 pub const T_PREAMP: isize = 15;
 pub const T_BALANCE: isize = 16;
-/// Section disclosure in the popover: T_SECTION + index.
-pub const T_SECTION: isize = 30;
+pub const T_MUTE: isize = 17;
+pub const T_TAB: isize = 30;
 pub const T_PRESET: isize = 20;
 pub const T_SAVE_PRESET: isize = 21;
 pub const T_DELETE_PRESET: isize = 22;
@@ -79,6 +80,18 @@ define_class!(
         fn act(&self, sender: &NSControl) {
             handle(self.mtm(), sender);
         }
+
+        /// A dropdown's menu item: remember the choice for the dropdown.
+        #[unsafe(method(pick:))]
+        fn pick(&self, sender: &objc2_app_kit::NSMenuItem) {
+            theme::picked(sender.tag());
+        }
+
+        /// Status item context menu.
+        #[unsafe(method(menu:))]
+        fn menu(&self, sender: &objc2_app_kit::NSMenuItem) {
+            command(self.mtm(), sender.tag());
+        }
     }
 );
 
@@ -119,16 +132,6 @@ impl Flipped {
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
-}
-
-/// SF Pro Rounded, for values.
-pub fn rounded(size: f64, semibold: bool) -> Retained<NSFont> {
-    let base = font(size, semibold);
-    let d = base.fontDescriptor();
-    match d.fontDescriptorWithDesign(unsafe { objc2_app_kit::NSFontDescriptorSystemDesignRounded }) {
-        Some(r) => NSFont::fontWithDescriptor_size(&r, size).unwrap_or(base),
-        None => base,
-    }
 }
 
 pub fn font(size: f64, semibold: bool) -> Retained<NSFont> {
@@ -208,13 +211,6 @@ pub fn popup(mtm: MainThreadMarker, parent: &NSView, frame: NSRect, tag: isize) 
     p
 }
 
-pub fn divider(mtm: MainThreadMarker, parent: &NSView, x: f64, y: f64, w: f64) {
-    let b = NSBox::new(mtm);
-    b.setBoxType(NSBoxType::Separator);
-    b.setFrame(rect(x, y, w, 1.0));
-    parent.addSubview(&b);
-}
-
 pub fn set_items(p: &NSPopUpButton, items: &[String], selected: Option<&str>) {
     let same = p.numberOfItems() as usize == items.len() && items.iter().enumerate().all(|(i, t)| p.itemTitleAtIndex(i as isize).to_string() == *t);
     if !same {
@@ -264,16 +260,8 @@ fn handle(mtm: MainThreadMarker, sender: &NSControl) {
     let tag = sender.tag();
     let v = sender.doubleValue();
     match tag {
-        T_POWER => app::set_enabled(state(sender)),
-        T_SETTINGS => {
-            menubar::close_popover();
-            equalizer::open(mtm, equalizer::Tab::Settings);
-        }
-        T_ADVANCED => {
-            menubar::close_popover();
-            equalizer::open(mtm, equalizer::Tab::Equalizer);
-        }
-        T_QUIT => objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None),
+        T_POWER | T_AUTO_HEADROOM | T_EQ_ON | T_BASS_ON | T_PEQ_ON | T_WIDTH_ON | T_XFEED_ON | T_ROOM_ON | T_LIMIT_ON => return set_flag(tag, state(sender)),
+        T_SETTINGS | T_ADVANCED | T_QUIT | T_MUTE => return command(mtm, tag),
         T_DEVICE => popover::choose_device(popup_index(sender)),
         T_FIX => settings::open_privacy(),
         T_VOLUME => popover::set_volume(v),
@@ -287,10 +275,6 @@ fn handle(mtm: MainThreadMarker, sender: &NSControl) {
         T_EXPORT => settings::export_dialog(mtm),
         T_LOGIN => settings::set_login(state(sender)),
         T_PRIVACY => settings::open_privacy(),
-        T_AUTO_HEADROOM => app::with(|a| {
-            a.cfg.headroom = if state(sender) { crate::dsp::Headroom::Balanced } else { crate::dsp::Headroom::Off };
-            a.publish();
-        }),
         T_HEADROOM => app::with(|a| {
             a.cfg.headroom = crate::dsp::Headroom::ALL[popup_index(sender).clamp(0, 2) as usize];
             a.publish();
@@ -330,19 +314,6 @@ fn handle(mtm: MainThreadMarker, sender: &NSControl) {
                 equalizer::rebuild_rows(mtm);
             }
         }
-        t if (T_SECTION..T_SECTION + 10).contains(&t) => popover::toggle_section((t - T_SECTION) as usize),
-        T_EQ_ON | T_BASS_ON | T_PEQ_ON | T_WIDTH_ON | T_XFEED_ON | T_ROOM_ON | T_LIMIT_ON => {
-            let on = state(sender);
-            app::set_sound(|s| match tag {
-                T_EQ_ON => s.eq_on = on,
-                T_BASS_ON => s.bass_on = on,
-                T_PEQ_ON => s.peq_on = on,
-                T_WIDTH_ON => s.width_on = on,
-                T_XFEED_ON => s.crossfeed_on = on,
-                T_ROOM_ON => s.room_on = on,
-                _ => s.limiter_on = on,
-            })
-        }
         T_EQ_RESET => app::set_sound(|s| {
             s.bands = [0.0; 10];
             s.mid_db = 0.0;
@@ -354,6 +325,75 @@ fn handle(mtm: MainThreadMarker, sender: &NSControl) {
         equalizer::rebuild_rows(mtm);
     }
     refresh();
+}
+
+/// Buttons that open or quit things (also used by the status item menu).
+pub fn command(mtm: MainThreadMarker, tag: isize) {
+    match tag {
+        T_SETTINGS => {
+            menubar::close_popover();
+            equalizer::open(mtm, equalizer::Tab::Settings);
+        }
+        T_ADVANCED => {
+            menubar::close_popover();
+            equalizer::open(mtm, equalizer::Tab::Equalizer);
+        }
+        T_QUIT => objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None),
+        T_MUTE => {
+            if let Some(d) = app::get(|a| a.device.clone()) {
+                let m = crate::audio::devices::muted(d.id).unwrap_or(false);
+                crate::audio::devices::set_muted(d.id, !m);
+            }
+            refresh_values();
+        }
+        _ => {}
+    }
+}
+
+/// An on/off control (switch, checkbox, toggle) changed.
+pub fn set_flag(tag: isize, on: bool) {
+    match tag {
+        T_POWER => return app::set_enabled(on),
+        T_AUTO_HEADROOM => app::with(|a| {
+            a.cfg.headroom = if on { crate::dsp::Headroom::Balanced } else { crate::dsp::Headroom::Off };
+            a.publish();
+        }),
+        _ => app::set_sound(|s| match tag {
+            T_EQ_ON => s.eq_on = on,
+            T_BASS_ON => s.bass_on = on,
+            T_PEQ_ON => s.peq_on = on,
+            T_WIDTH_ON => s.width_on = on,
+            T_XFEED_ON => s.crossfeed_on = on,
+            T_ROOM_ON => s.room_on = on,
+            T_LIMIT_ON => s.limiter_on = on,
+            _ => {}
+        }),
+    }
+    refresh_values();
+}
+
+/// A dropdown item was chosen.
+pub fn dropdown_picked(tag: isize, index: isize) {
+    match tag {
+        T_PRESET => {
+            let name = app::get(|a| a.presets().get(index.max(0) as usize).map(|p| p.name.clone()));
+            if let Some(n) = name {
+                app::with(|a| a.apply_preset(&n));
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                equalizer::rebuild_rows(mtm);
+            }
+        }
+        T_DEVICE => popover::choose_device(index),
+        _ => {}
+    }
+    refresh();
+}
+
+pub fn segment_changed(tag: isize, index: usize) {
+    if tag == T_TAB {
+        popover::set_tab(index);
+    }
 }
 
 /// A continuous control moved (slider, dial, EQ fader) to `v`.
