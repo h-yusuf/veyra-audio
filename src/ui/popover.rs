@@ -369,8 +369,8 @@ fn summary(i: usize, s: &crate::dsp::Sound) -> String {
             }
             if parts.is_empty() { "Off".into() } else { parts.join(", ") }
         }
-        _ if !s.limiter_on => "Off".into(),
-        _ => format!("Ceiling {:.1} dB", s.ceiling_db),
+        _ if !s.limiter_on => "Off, peaks pass through".into(),
+        _ => format!("Bass first, {:.1} dB", s.ceiling_db),
     }
 }
 

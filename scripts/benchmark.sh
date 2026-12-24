@@ -90,7 +90,7 @@ echo "$PROBE"
 echo '```'
 echo
 echo "\`io_delay\` is the IO cycle's output time minus its input time as reported by Core Audio"
-echo "(tap capture to playback). The limiter adds a further 1.5 ms lookahead. Acoustic"
+echo "(tap capture to playback). Output protection (bass guard + limiter) adds a further 3.0 ms lookahead. Acoustic"
 echo "end-to-end latency was not measured (it needs a loopback microphone setup)."
 echo "Battery impact was not measured."
 } > "$OUT"

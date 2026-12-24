@@ -279,6 +279,8 @@ pub struct Meters {
     pub in_peak: [AtomicU32; 2],
     pub out_peak: [AtomicU32; 2],
     pub reduction_db: AtomicU32,
+    /// Dynamic bass: how far the low band was turned down (dB).
+    pub bass_reduction_db: AtomicU32,
     pub clips: AtomicU32,
     /// Set by the UI while a visualisation is on screen.
     pub viz: AtomicBool,
@@ -300,6 +302,7 @@ impl Meters {
             in_peak: [f32a(0.0), f32a(0.0)],
             out_peak: [f32a(0.0), f32a(0.0)],
             reduction_db: f32a(0.0),
+            bass_reduction_db: f32a(0.0),
             clips: AtomicU32::new(0),
             viz: AtomicBool::new(false),
             ring: spectrum::Ring::new(),
@@ -349,6 +352,7 @@ pub struct Chain {
     balance: f64,
     crossfeed: crossfeed::Crossfeed,
     roomfx: crossfeed::Room,
+    guard: limiter::BassGuard,
     limiter: limiter::Limiter,
 }
 
@@ -376,10 +380,12 @@ impl Chain {
             balance: 0.0,
             crossfeed: crossfeed::Crossfeed::new(),
             roomfx: crossfeed::Room::new(),
+            guard: limiter::BassGuard::new(),
             limiter: limiter::Limiter::new(),
         };
         c.crossfeed.set_rate(fs);
         c.roomfx.set_rate(fs);
+        c.guard.set_rate(fs);
         c.limiter.set_rate(fs);
         // Start exactly at the target (the engine itself fades in).
         c.preamp = c.target[T_PREAMP] as f64;
@@ -401,7 +407,7 @@ impl Chain {
     }
 
     pub fn latency_frames(&self) -> usize {
-        self.limiter.latency()
+        self.guard.latency() + self.limiter.latency()
     }
 
     /// Move every live parameter one block toward the target.
@@ -548,7 +554,11 @@ impl Chain {
         }
 
         let ceiling = db_to_lin(self.target[T_CEILING] as f64);
-        let st = self.limiter.process(l, r, self.target[T_LIMIT_ON] > 0.5, ceiling);
+        // Bass gives way first; the limiter only catches what remains.
+        let protect = self.target[T_LIMIT_ON] > 0.5;
+        let bass_gr = self.guard.process(l, r, protect, ceiling);
+        Meters::raise(&m.bass_reduction_db, bass_gr);
+        let st = self.limiter.process(l, r, protect, ceiling);
         Meters::raise(&m.reduction_db, st.reduction_db);
         if st.clipped > 0 {
             m.clips.fetch_add(st.clipped, Relaxed);
@@ -594,13 +604,15 @@ mod tests {
     }
 
     #[test]
-    fn flat_is_bit_transparent_after_latency() {
+    fn flat_is_transparent_in_level() {
+        // Flat sound: unity magnitude everywhere (the bass guard's crossover
+        // only rotates phase around 150 Hz).
         let fs = 48000.0;
-        let src = sine(440.0, fs, 9600, 0.5);
-        let out = run(&Sound::default(), &src, fs, 512);
-        let d = (fs * 0.0015) as usize;
-        for i in d..src.len() {
-            assert!((out[i] - src[i - d]).abs() < 1e-9, "sample {i}");
+        for f in [40.0, 150.0, 440.0, 5000.0] {
+            let src = sine(f, fs, 48000, 0.5);
+            let out = run(&Sound::default(), &src, fs, 512);
+            let amp = (out[24000..].iter().map(|v| v * v).sum::<f64>() / 24000.0).sqrt() * 2f64.sqrt();
+            assert!((amp - 0.5).abs() < 0.005, "{f} Hz {amp}");
         }
     }
 
@@ -651,8 +663,10 @@ mod tests {
         let m = Meters::new();
         let mut c = Chain::new(fs, &bus);
         let mut biggest_step: f64 = 0.0;
-        // Fill the limiter delay line first.
-        c.process(&mut vec![0.5; 256], &mut vec![0.5; 256], &bus, &m);
+        // Fill the delay lines and let the crossover settle first.
+        for _ in 0..40 {
+            c.process(&mut vec![0.5; 256], &mut vec![0.5; 256], &bus, &m);
+        }
         let mut prev = 0.5f64;
         bus.publish(&b.target(Headroom::Full, fs));
         for _ in 0..200 {
@@ -704,6 +718,56 @@ mod tests {
         // Balanced headroom: about -5 dB, not -19.
         let eff = s.effective_preamp(Headroom::Balanced, 48000.0);
         assert!(eff > -6.0 && eff < -4.5, "preamp {eff}");
+    }
+
+    /// Investigation: a loud modern-master-like signal (kick at 55 Hz peaking
+    /// -1 dBFS plus mid content) through Bass Booster with headroom Off.
+    #[test]
+    #[ignore]
+    fn investigate_limiter_load() {
+        let fs = 48000.0;
+        let p = crate::presets::builtin().into_iter().find(|p| p.name == "Bass Booster").unwrap();
+        let mut s = Sound::default();
+        s.apply_tone(&p.sound);
+        let n = (fs * 4.0) as usize;
+        let src: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs;
+                let beat = t % 0.5; // 120 bpm kick
+                let kick = (-beat * 18.0).exp() * (2.0 * std::f64::consts::PI * 55.0 * t).sin();
+                let mids = 0.25 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() + 0.15 * (2.0 * std::f64::consts::PI * 2500.0 * t).sin();
+                0.6 * kick + mids
+            })
+            .collect();
+        let pk = src.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        for (name, h) in [("Off", Headroom::Off), ("Balanced", Headroom::Balanced), ("Full", Headroom::Full)] {
+            let bus = ParamBus::new(&s.target(h, fs));
+            let m = Meters::new();
+            let mut c = Chain::new(fs, &bus);
+            let (mut worst, mut sum, mut blocks) = (0.0f64, 0.0, 0);
+            let mut out_pk = 0.0f64;
+            let mut bass_worst = 0.0f64;
+            for ch in src.chunks(256) {
+                let (mut l, mut r) = (ch.to_vec(), ch.to_vec());
+                c.process(&mut l, &mut r, &bus, &m);
+                let gr = Meters::take(&m.reduction_db) as f64;
+                bass_worst = bass_worst.max(Meters::take(&m.bass_reduction_db) as f64);
+                worst = worst.max(gr);
+                sum += gr;
+                blocks += 1;
+                out_pk = out_pk.max(l.iter().fold(0.0f64, |a, v| a.max(v.abs())));
+            }
+            eprintln!(
+                "{name:9} preamp {:+5.1} dB | input peak {:+.1} dBFS | full-mix limiter avg {:.1} dB, max {:.1} dB | bass band max {:.1} dB | clips {}",
+                s.effective_preamp(h, fs),
+                20.0 * pk.log10(),
+                sum / blocks as f64,
+                worst,
+                bass_worst,
+                m.clips.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            let _ = out_pk;
+        }
     }
 
     #[test]

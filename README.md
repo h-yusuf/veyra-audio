@@ -29,7 +29,10 @@ Built for Apple Silicon (tested on a MacBook Air M2, 8 GB). Requires macOS 14.4 
   room (early reflections). Each bypassable. These are stereo effects, not Dolby
   Atmos or Apple Spatial Audio, and there is no head tracking.
 - **Audio safety**: automatic preamp headroom (from the real combined response),
-  peak monitoring, clip indicator, stereo-linked 1.5 ms lookahead limiter,
+  peak monitoring, clip indicator, dynamic bass protection (on loud peaks
+  only the band below 150 Hz is turned down, so boosts never duck vocals)
+  followed by a stereo-linked lookahead limiter; switch it off to let peaks
+  pass through untouched,
   parameter smoothing (no clicks or level jumps on preset switches), fade in/out
   on start/stop.
 - **Presets**: Flat, Bass Booster (broad +12 dB lift below 130 Hz, flat again
@@ -81,12 +84,12 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) (regenerate with `scripts/benchmark.s
 On the M2 test machine (60 s per phase, popover closed): processing off
 0.12 % CPU / 22 MB; processing on 0.40 % CPU / 23 MB; processing with the
 equalizer window open (30 fps spectrum) 3.9 % / 44 MB. Core Audio reports
-10.67 ms from tap capture to playback, plus 1.5 ms limiter lookahead.
+10.67 ms from tap capture to playback, plus 3.0 ms protection lookahead.
 
 ## Known limits
 
 - Only the output device's first stream is tapped. Channels beyond left/right
-  pass through unprocessed (1.5 ms earlier than L/R, the limiter lookahead).
+  pass through unprocessed (3 ms earlier than L/R, the protection lookahead).
 - Ad-hoc signed only; distributing to other Macs without Gatekeeper prompts
   needs a Developer ID signature and notarization.
 - Not yet exercised on this machine: Bluetooth headsets with a microphone in

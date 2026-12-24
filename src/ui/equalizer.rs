@@ -209,7 +209,7 @@ fn build(mtm: MainThreadMarker) {
     section(&mut y, "Virtual room (subtle early reflections)", Some(T_ROOM_ON), &mut checks);
     row(&mut y, "Amount", T_ROOM, 0.0, 100.0, &mut sliders);
     y += 6.0;
-    section(&mut y, "Output limiter (stereo-linked)", Some(T_LIMIT_ON), &mut checks);
+    section(&mut y, "Output protection (bass gives way first, then limiter)", Some(T_LIMIT_ON), &mut checks);
     row(&mut y, "Ceiling", T_CEILING, -6.0, 0.0, &mut sliders);
     y += 8.0;
     let note = NSTextField::wrappingLabelWithString(

@@ -11,7 +11,8 @@
                             │ one IO proc, one clock, one cycle
                             ▼
    preamp ► bass (3) ► tone (2) ► graphic EQ (10) ► parametric (≤16)
-          ► stereo width ► crossfeed ► room ► stereo-linked limiter
+          ► stereo width ► crossfeed ► room
+          ► dynamic bass guard (LR4 split at 150 Hz, low band only) ► limiter
                             │
                             ▼
                  aggregate output = device D  ──► speakers / headphones
@@ -73,7 +74,17 @@ how to grant access.
 
 IO buffer 256 frames requested on the aggregate. Core Audio's timestamps for an
 IO cycle (output time − input time) are measured on every callback and shown in
-Settings › Diagnostics; the limiter adds 1.5 ms lookahead.
+Settings › Diagnostics; bass guard and limiter add 1.5 ms lookahead each.
+
+## Output protection
+
+With big bass boosts, loud masters push the output past the ceiling on
+every kick. A full-mix limiter then ducks vocals and everything else by up to
+~9 dB per kick (measured on a synthetic loud master with the Bass Booster
+preset). The bass guard splits at 150 Hz (4th-order Linkwitz-Riley, bands in
+phase) and turns down only the low band by just enough; on the same signal
+the full-mix limiter then does nothing. Switching protection off passes peaks
+through with no clamp at all.
 
 ## Files
 
@@ -90,7 +101,7 @@ src/dsp/equalizer.rs     graphic bands, parametric filter type
 src/dsp/bass.rs          sub / punch / warmth
 src/dsp/stereo.rs        mid/side width
 src/dsp/crossfeed.rs     crossfeed + room
-src/dsp/limiter.rs       lookahead limiter
+src/dsp/limiter.rs       dynamic bass guard + lookahead limiter
 src/dsp/spectrum.rs      atomic ring, FFT, display bands
 src/dsp/mod.rs           Sound, ParamBus, Meters, Chain
 src/presets/manager.rs   built-in presets

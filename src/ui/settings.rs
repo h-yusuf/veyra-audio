@@ -162,7 +162,7 @@ pub fn tick() {
                     let l = &run.latency;
                     s += &format!("Engine     running on {} at {:.0} Hz\n", run.device.name, run.rate);
                     s += &format!(
-                        "Latency    IO buffer {} frames ({:.1} ms) · limiter {:.1} ms · tap→output {:.1} ms (HAL timestamps)\n",
+                        "Latency    IO buffer {} frames ({:.1} ms) · protection {:.1} ms · tap→output {:.1} ms (HAL timestamps)\n",
                         l.buffer_frames,
                         l.buffer_frames as f64 / l.rate * 1000.0,
                         l.dsp_frames as f64 / l.rate * 1000.0,
